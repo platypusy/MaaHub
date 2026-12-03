@@ -32,8 +32,8 @@ KINDS = {
     "maa_wpf": {"label": "MAA 官方界面", "profile": "配置方案", "autorun": True, "quit": False,
                 "hint": "参数 --config <配置名>。关闭“自动执行”会附加 --skip-startup-auto-run；"
                         "“完成后退出”需在 MAA 设置 → 运行设置 中开启。"},
-    "mfa": {"label": "MFAAvalonia", "profile": "配置文件", "autorun": False, "quit": False,
-            "hint": "参数 -c <配置名称>。自动执行与完成后动作请在该程序自己的设置中配置。"},
+    "mfa": {"label": "MFAAvalonia", "profile": "实例", "autorun": True, "quit": True,
+            "hint": "参数 [--autostart] [-i <实例>] [-q]。开启“自动执行”后“完成后退出”生效；旧版单配置自动回退为 -c <配置>。"},
     "mxu": {"label": "MXU", "profile": "实例", "autorun": True, "quit": True,
             "hint": "参数 --autostart -i <实例名> [-q]。只有开启“自动执行”时，实例与“完成后退出”才生效。"},
     "custom": {"label": "通用程序", "profile": None, "autorun": False, "quit": False,
@@ -41,6 +41,9 @@ KINDS = {
 }
 
 EXE_BLACKLIST = re.compile(r"(updater|maapicli|uninst|setup|crashpad|dependency)", re.I)
+UPDATER_RE = re.compile(r"(updater|update|applier)", re.I)
+EXIT_GRACE_SEC = 6.0
+UPDATE_GRACE_SEC = 120.0
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -225,8 +228,8 @@ def detect_app(folder):
     exes = candidate_exes(folder)
     if os.path.isfile(j("MAA.exe")) and (os.path.isfile(j("MaaCore.dll")) or os.path.isfile(j("config", "gui.json"))):
         return "maa_wpf", "MAA.exe"
-    if os.path.isfile(j("MFAAvalonia.dll")) or os.path.isfile(j("MFAAvalonia.exe")):
-        others = [e for e in exes if e.lower() != "mfaavalonia.exe"]
+    if os.path.isfile(j("MFAAvalonia.dll")) or os.path.isfile(j("MFAAvalonia.exe")) or os.path.isfile(j("MFAWPF.exe")):
+        others = [e for e in exes if e.lower() not in ("mfaavalonia.exe", "mfawpf.exe")]
         return "mfa", (others or exes or ["MFAAvalonia.exe"])[0]
     if exes and (glob.glob(j("config", "mxu-*.json")) or os.path.isfile(j("interface.json"))):
         exes.sort(key=lambda e: os.path.getsize(j(e)), reverse=True)
@@ -247,18 +250,24 @@ def suggest_name(folder, kind):
     """给新添加的程序起一个好读的名字，返回 (名称, 副标题)"""
     if kind == "maa_wpf":
         return KNOWN_PROJECTS["maa"]
-    info = read_json(os.path.join(folder, "interface.json")) or {}
-    raw = str(info.get("name") or "")
+    meta = integrations.pi_meta(folder)
+    raw = meta.get("name", "")
     if raw.lower() in KNOWN_PROJECTS:
         return KNOWN_PROJECTS[raw.lower()]
+    label = meta.get("label", "")
+    desc = meta.get("description", "")
+    if label or raw:
+        name = label if (label and len(label) <= 20) else (raw or label)
+        sub = desc if desc and desc != name else (label if label and label != name else "")
+        return name, sub
     base = os.path.basename(folder.rstrip("\\/"))
     base = re.sub(r"[-_ ]?(win|windows)?[-_ ]?(x64|x86_64|amd64|arm64)?[-_ ]?v?\d+(\.\d+)+.*$", "", base, flags=re.I)
-    return raw or base or "未命名程序", ""
+    return base or "未命名程序", ""
 
 
 def is_maa_family(folder):
     j = lambda *p: os.path.join(folder, *p)
-    return any(os.path.isfile(j(x)) for x in ("interface.json", "MaaCore.dll", "MFAAvalonia.dll"))
+    return any(os.path.isfile(j(x)) for x in ("interface.json", "MaaCore.dll", "MFAAvalonia.dll", "MFAWPF.exe"))
 
 
 def list_profiles(app):
@@ -274,8 +283,15 @@ def build_args(app):
         if not app.get("autorun", True):
             args.append("--skip-startup-auto-run")
     elif kind == "mfa":
-        if profile:
-            args += ["-c", profile]
+        use_inst = integrations.has_mfa_instances(app.get("folder", ""))
+        if app.get("autorun"):
+            args.append("--autostart")
+            if profile:
+                args += (["-i", profile] if use_inst else ["-c", profile])
+            if app.get("quit_after"):
+                args.append("-q")
+        elif profile:
+            args += (["-i", profile] if use_inst else ["-c", profile])
     elif kind == "mxu":
         if app.get("autorun"):
             args.append("--autostart")
@@ -438,8 +454,12 @@ class Hub:
         self.apps, self.settings = self._load()
         self.running = {}        # id -> [pid]
         self.locked = {}         # id -> 进程权限更高，无法由 MaaHub 结束
+        self.updating = {}       # id -> 进程暂时消失但疑似正在更新重启
         self.run_started = {}    # id -> 开始时间
+        self._missing_since = {} # id -> 进程首次消失的时间（退出防抖）
+        self._stopping = set()   # 用户手动停止的 id（跳过防抖）
         self.events = []         # 给界面的通知
+        self.on_notify = None    # 外部通知回调 (kind, text, desktop_hint)
         self.seq = None
         self._stop = threading.Event()
         self.refresh()
@@ -474,37 +494,81 @@ class Hub:
                 raise KeyError("应用不存在")
             return a
 
-    def notify(self, kind, text):
+    def notify(self, kind, text, desktop=False):
         with self.lock:
             self.events.append({"t": time.time(), "kind": kind, "text": text})
             self.events = self.events[-50:]
+            cb = self.on_notify
+        if desktop and cb:
+            try:
+                cb(kind, text)
+            except Exception:
+                pass
 
     # ---------- 监控
     def exe_path(self, a):
         return os.path.join(a["folder"], a["exe"])
 
+    def _has_updater_proc(self, folder, procs):
+        prefix = norm(folder)
+        if not prefix:
+            return False
+        prefix += os.sep
+        for path in procs:
+            if path.startswith(prefix) and UPDATER_RE.search(os.path.basename(path)):
+                return True
+        return False
+
     def refresh(self):
         procs = running_processes()
+        now = time.time()
         changed = False
+        pending_notes = []
         with self.lock:
             for a in self.apps:
+                aid = a["id"]
                 pids = procs.get(norm(self.exe_path(a)), [])
-                was = bool(self.running.get(a["id"]))
-                self.running[a["id"]] = pids
-                if pids and not was:
-                    starts = [s for s in (process_start_time(p) for p in pids) if s]
-                    self.run_started[a["id"]] = min(starts) if starts else time.time()
-                    self.locked[a["id"]] = not all(can_terminate(p) for p in pids)
-                elif was and not pids:
-                    start = self.run_started.pop(a["id"], None)
-                    end = time.time()
-                    if start:
+                was = bool(self.running.get(aid)) or (aid in self._missing_since)
+                if pids:
+                    self._missing_since.pop(aid, None)
+                    self._stopping.discard(aid)
+                    self.updating.pop(aid, None)
+                    if not self.running.get(aid) and aid not in self.run_started:
+                        starts = [s for s in (process_start_time(p) for p in pids) if s]
+                        self.run_started[aid] = min(starts) if starts else now
+                    self.running[aid] = pids
+                    self.locked[aid] = not all(can_terminate(p) for p in pids)
+                elif was:
+                    manual_stop = aid in self._stopping
+                    updater_alive = (not manual_stop) and self._has_updater_proc(a["folder"], procs)
+                    if manual_stop:
+                        grace = 0.0
+                    else:
+                        grace = UPDATE_GRACE_SEC if updater_alive else EXIT_GRACE_SEC
+                    miss = self._missing_since.setdefault(aid, now)
+                    if now - miss < grace:
+                        # 仍在退出/更新重启宽限期内：继续保持运行态，避免误打断顺序执行
+                        self.updating[aid] = updater_alive
+                        continue
+                    # 超过宽限期，确认已退出
+                    self._missing_since.pop(aid, None)
+                    self._stopping.discard(aid)
+                    self.updating.pop(aid, None)
+                    self.running[aid] = []
+                    self.locked.pop(aid, None)
+                    start = self.run_started.pop(aid, None)
+                    end = miss if not manual_stop else now
+                    if start and end >= start:
                         a["history"] = (a.get("history") or [])[-29:] + [{"start": start, "end": end}]
                         changed = True
-                    self.notify("info", f"{a['name']} 已退出" +
-                                (f"，运行了 {fmt_duration(end - start)}" if start else ""))
+                    msg = f"{a['name']} 已退出" + (f"，运行了 {fmt_duration(end - start)}" if start else "")
+                    pending_notes.append(("info", msg, True))
+                else:
+                    self.running[aid] = []
         if changed:
             self.save()
+        for kind, msg, desktop in pending_notes:
+            self.notify(kind, msg, desktop=desktop)
 
     def _monitor(self):
         while not self._stop.wait(1.5):
@@ -547,6 +611,8 @@ class Hub:
 
     def stop(self, aid):
         a = self.get(aid)
+        with self.lock:
+            self._stopping.add(aid)
         self.kill(aid)
 
         def later():
@@ -554,6 +620,8 @@ class Hub:
             self.refresh()
             if self.running.get(aid):
                 if not self.kill(aid, force=True):
+                    with self.lock:
+                        self._stopping.discard(aid)
                     self.notify("error", f"无法结束 {a['name']}，它可能以管理员身份运行。"
                                          "请以管理员身份运行 MaaHub，或在该程序内手动退出。")
                 time.sleep(1)
@@ -606,7 +674,7 @@ class Hub:
             nxt = next((st for st in s["steps"] if st["state"] == "wait"), None)
             if nxt is None:
                 s["active"], s["finished"] = False, now
-                self.notify("success", "顺序执行已全部完成")
+                self.notify("success", "顺序执行已全部完成", desktop=True)
                 return
             nxt["start"] = now
             if self.running.get(nxt["id"]):

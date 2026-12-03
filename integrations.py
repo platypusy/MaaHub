@@ -2,12 +2,14 @@
 """
 与各自动化软件“贯通”的部分：
   · 真实版本：读 exe 文件版本、interface.json、软件自己的日志，而不是文件夹名
-  · 配置与任务：读各软件自己的配置文件，列出每套配置里的任务和勾选状态（只读）
-  · 运行动态：从日志里解析任务开始/完成/失败事件
+  · 配置与任务：读各软件自己的配置文件，列出每套配置/实例里的任务和勾选状态（只读）
+  · 运行动态：从日志里解析任务开始/完成/失败事件与启动分界
+  · 元数据与只读更新检查：解析 interface.json 的 github / mirrorchyan_rid，查询远端最新版本
+  · 报错现场截图：扫描 debug/on_error 等目录中的错误截图（只读）
 
 支持的格式：
   maa_wpf  MAA 官方界面   config/gui.new.json、resource/version.json、debug/asst.log
-  mfa      MFAAvalonia    config/instances/*.json、logs/log-*.log、debug/maafw.log
+  mfa      MFAAvalonia    appsettings.json、config/instances/*.json、logs/log-*.log、debug/maafw.log
   mxu      MXU            config/mxu-*.json、debug/maafw.log、debug/日期.log
 """
 import ctypes
@@ -16,7 +18,13 @@ import json
 import os
 import re
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from ctypes import wintypes
+
+USER_AGENT = "MaaHub/1.2.0 (+https://github.com/platypusy/MaaHub)"
+
 
 # ================================================================ 通用读取
 def _strip_jsonc(text):
@@ -132,15 +140,37 @@ def _grep_last(path, regex, max_bytes=4_000_000):
 
 # ================================================================ MaaFramework 项目接口（interface.json）
 def pi_interface(folder):
-    """合并 interface.json 及其 import 的文件，返回 (interface, tasks, zh 翻译表)"""
-    root = read_jsonc(os.path.join(folder, "interface.json"))
+    """递归合并 interface.json 及其 import 文件，返回 (interface, tasks, zh 翻译表)"""
+    root_path = os.path.join(folder, "interface.json")
+    root = read_jsonc(root_path)
     if not isinstance(root, dict):
         return None, [], {}
-    tasks = list(root.get("task") or [])
-    for rel in root.get("import") or []:
-        sub = read_jsonc(os.path.join(folder, rel))
-        if isinstance(sub, dict):
-            tasks += sub.get("task") or []
+    tasks = []
+    visited = set()
+
+    def collect(path, doc):
+        norm_p = os.path.normcase(os.path.abspath(path))
+        if norm_p in visited or not isinstance(doc, dict):
+            return
+        visited.add(norm_p)
+        t_list = doc.get("task")
+        if isinstance(t_list, list):
+            tasks.extend(t_list)
+        elif isinstance(t_list, dict):
+            tasks.extend(v for v in t_list.values() if isinstance(v, dict))
+        base = os.path.dirname(path)
+        for rel in doc.get("import") or []:
+            if not isinstance(rel, str):
+                continue
+            cand = os.path.join(folder, rel)
+            if not os.path.isfile(cand):
+                cand = os.path.join(base, rel)
+            sub = read_jsonc(cand)
+            if isinstance(sub, dict):
+                collect(cand, sub)
+
+    collect(root_path, root)
+
     zh = {}
     langs = root.get("languages") or {}
     for key in ("zh_cn", "zh-CN", "zh_CN", "zh-cn", "zh_hans"):
@@ -162,12 +192,65 @@ def pi_task_labels(folder):
     _, tasks, zh = pi_interface(folder)
     by_name, by_entry = {}, {}
     for t in tasks:
-        label = tr(t.get("label"), zh) or t.get("name") or ""
+        label = tr(t.get("label"), zh) or tr(t.get("display"), zh) or t.get("name") or ""
         if t.get("name"):
             by_name[t["name"]] = label
         if t.get("entry"):
             by_entry.setdefault(t["entry"], label)
     return by_name, by_entry
+
+
+def _parse_github(raw):
+    """将各种形式的 GitHub 地址规范化为 (url, owner/repo)"""
+    s = str(raw or "").strip()
+    if not s:
+        return "", ""
+    m = re.search(r"github\.com/([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)", s, re.I)
+    if m:
+        repo = m.group(1).removesuffix(".git")
+        return f"https://github.com/{repo}", repo
+    if re.fullmatch(r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+", s):
+        return f"https://github.com/{s}", s
+    return "", ""
+
+
+def pi_meta(folder):
+    """从 interface.json 提取项目元数据（自动翻译多语言字段）"""
+    root, _, zh = pi_interface(folder)
+    if not isinstance(root, dict):
+        return {}
+    gh_url, gh_repo = _parse_github(root.get("github") or root.get("url"))
+    label = tr(root.get("label"), zh) or tr(root.get("title"), zh) or tr(root.get("display"), zh)
+    desc = tr(root.get("description"), zh)
+    # 去掉 markdown 标记与换行，保留简洁单行简介
+    if desc:
+        desc = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", desc)
+        desc = re.sub(r"[#*`_>]+", "", desc).splitlines()[0].strip()
+        if len(desc) > 48:
+            desc = desc[:47] + "…"
+    return {
+        "name": str(root.get("name") or "").strip(),
+        "label": str(label or "").strip(),
+        "description": desc,
+        "version": str(root.get("version") or "").strip(),
+        "icon": str(root.get("icon") or "").strip(),
+        "github": gh_url,
+        "github_repo": gh_repo,
+        "mirrorchyan_rid": str(root.get("mirrorchyan_rid") or "").strip(),
+    }
+
+
+def repo_info(app):
+    """返回应用的仓库与更新源信息（优先 interface.json，MAA 官方内置默认源）"""
+    meta = pi_meta(app.get("folder", ""))
+    gh_url = meta.get("github", "")
+    gh_repo = meta.get("github_repo", "")
+    rid = meta.get("mirrorchyan_rid", "")
+    if app.get("kind") == "maa_wpf":
+        gh_url = gh_url or "https://github.com/MaaAssistantArknights/MaaAssistantArknights"
+        gh_repo = gh_repo or "MaaAssistantArknights/MaaAssistantArknights"
+        rid = rid or "MAA"
+    return {"github": gh_url, "github_repo": gh_repo, "mirrorchyan_rid": rid}
 
 
 # ================================================================ 真实版本
@@ -213,6 +296,154 @@ def versions(app):
     return out
 
 
+# ================================================================ 只读版本更新检查
+_update_cache = {}
+UPDATE_CACHE_TTL = 600
+
+
+def _ver_key(v):
+    """将版本串转为可比较元组：(主数字列表, 是否正式版, 预发布文本)"""
+    s = str(v or "").strip().lstrip("vV")
+    if not s:
+        return None
+    main, _, pre = s.partition("-")
+    nums = [int(x) for x in re.findall(r"\d+", main)]
+    if not nums:
+        return None
+    # 去掉尾部多余的 0 便于比较（例如 6.14.1.0 == 6.14.1）
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    is_stable = 1 if not pre else 0
+    return (nums, is_stable, pre.lower())
+
+
+def is_newer_version(remote, local):
+    rk, lk = _ver_key(remote), _ver_key(local)
+    if not rk:
+        return False
+    if not lk:
+        return True
+    # 补齐长度比较数字部分
+    rn, ln = list(rk[0]), list(lk[0])
+    m = max(len(rn), len(ln))
+    rn += [0] * (m - len(rn))
+    ln += [0] * (m - len(ln))
+    if rn != ln:
+        return rn > ln
+    if rk[1] != lk[1]:
+        return rk[1] > lk[1]
+    return rk[2] > lk[2]
+
+
+def _http_json(url, timeout=8):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _clean_note(text, limit=260):
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    joined = "\n".join(lines[:6])
+    return joined[:limit] + ("…" if len(joined) > limit else "")
+
+
+def cached_update(aid):
+    return _update_cache.get(aid)
+
+
+def check_update(app, force=False):
+    """只读检查应用是否有新版本（优先 Mirror酱 公开版本查询，回退 GitHub Releases）"""
+    aid = app["id"]
+    now = time.time()
+    hit = _update_cache.get(aid)
+    if hit and not force and (now - hit.get("checked_at", 0) < UPDATE_CACHE_TTL):
+        return hit
+
+    vers = versions(app)
+    local_ver = vers[0]["value"] if vers else ""
+    repo = repo_info(app)
+    rid = repo.get("mirrorchyan_rid")
+    gh_repo = repo.get("github_repo")
+    gh_url = repo.get("github")
+
+    if not rid and not gh_repo:
+        res = {
+            "status": "unsupported", "current": local_ver, "latest": "",
+            "has_update": False, "source": "", "url": "", "note": "",
+            "checked_at": now, "error": "未配置更新源",
+        }
+        _update_cache[aid] = res
+        return res
+
+    errors = []
+    # 1. Mirror酱公开接口（不带 CDK 亦可查询最新版本号与发布说明）
+    if rid:
+        try:
+            q = urllib.parse.urlencode({
+                "current_version": local_ver or "",
+                "os": "win",
+                "arch": "x64",
+            })
+            url = f"https://mirrorchyan.com/api/resources/{urllib.parse.quote(rid)}/latest?{q}"
+            data = _http_json(url, timeout=8)
+            payload = data.get("data") if isinstance(data, dict) else None
+            latest = _norm_ver((payload or {}).get("version_name") or "")
+            if latest:
+                release_url = f"{gh_url}/releases/latest" if gh_url else f"https://mirrorchyan.com/zh/projects?rid={urllib.parse.quote(rid)}"
+                res = {
+                    "status": "ok",
+                    "current": local_ver,
+                    "latest": latest,
+                    "has_update": is_newer_version(latest, local_ver),
+                    "source": "Mirror酱",
+                    "url": release_url,
+                    "note": _clean_note((payload or {}).get("release_note") or ""),
+                    "checked_at": now,
+                    "error": "",
+                }
+                _update_cache[aid] = res
+                return res
+            errors.append(f"Mirror酱返回异常（code={data.get('code') if isinstance(data, dict) else '?'}）")
+        except Exception as e:
+            errors.append(f"Mirror酱：{e}")
+
+    # 2. 回退 GitHub Releases API
+    if gh_repo:
+        try:
+            data = _http_json(f"https://api.github.com/repos/{gh_repo}/releases/latest", timeout=8)
+            latest = _norm_ver(data.get("tag_name") or data.get("name") or "")
+            if latest:
+                res = {
+                    "status": "ok",
+                    "current": local_ver,
+                    "latest": latest,
+                    "has_update": is_newer_version(latest, local_ver),
+                    "source": "GitHub",
+                    "url": data.get("html_url") or f"{gh_url}/releases/latest",
+                    "note": _clean_note(data.get("body") or ""),
+                    "checked_at": now,
+                    "error": "",
+                }
+                _update_cache[aid] = res
+                return res
+            errors.append("GitHub 未返回版本号")
+        except Exception as e:
+            errors.append(f"GitHub：{e}")
+
+    res = {
+        "status": "error", "current": local_ver, "latest": "",
+        "has_update": False, "source": "", "url": f"{gh_url}/releases/latest" if gh_url else "",
+        "note": "", "checked_at": now, "error": "；".join(errors) or "检查失败",
+    }
+    _update_cache[aid] = res
+    return res
+
+
 # ================================================================ 配置与任务
 MAA_TYPE_NAMES = {
     "StartUp": "开始唤醒", "Recruit": "自动公招", "Infrast": "基建换班", "Fight": "理智作战",
@@ -255,29 +486,57 @@ def _maa_configs(folder):
     return out
 
 
+def has_mfa_instances(folder):
+    return bool(glob.glob(os.path.join(folder, "config", "instances", "*.json")))
+
+
 def _mfa_configs(folder):
-    # MFAAvalonia：-c 选择配置（config.json 即 Default），每个配置下有若干实例（界面上的标签页）
+    """
+    新版 MFAAvalonia 使用 config/instances/<id>.json 多实例模型，CLI 支持 -i <id|name> --autostart -q。
+    若存在多实例目录，则直接把每个实例作为独立可选项；否则回退到旧版 config/*.json。
+    """
     settings = read_jsonc(os.path.join(folder, "appsettings.json")) or {}
-    ids = [i for i in str(settings.get("Instances.Order") or settings.get("Instances.List") or "").split(",") if i]
-    if not ids:
-        ids = [os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(folder, "config", "instances", "*.json"))]
-    groups = []
-    for iid in ids:
-        inst = read_jsonc(os.path.join(folder, "config", "instances", iid + ".json"))
-        if not isinstance(inst, dict):
-            continue
-        tasks = [{"name": t.get("name", "?"), "type": t.get("entry", ""), "enabled": bool(t.get("default_check")),
-                  "detail": ""} for t in inst.get("TaskItems") or []]
-        groups.append({"title": f"实例「{inst.get('InstanceName') or iid}」", "tasks": tasks})
+    inst_dir = os.path.join(folder, "config", "instances")
+    disk_ids = [os.path.splitext(os.path.basename(p))[0] for p in sorted(glob.glob(os.path.join(inst_dir, "*.json")))]
+    if disk_ids:
+        ordered = [i.strip() for i in str(settings.get("Instances.Order") or settings.get("Instances.List") or "").split(",") if i.strip()]
+        ids = [i for i in ordered if i in disk_ids] + [i for i in disk_ids if i not in ordered]
+        last_active = str(settings.get("Instances.LastActive") or "").strip()
+        out = []
+        for idx, iid in enumerate(ids):
+            inst = read_jsonc(os.path.join(inst_dir, iid + ".json"))
+            if not isinstance(inst, dict):
+                continue
+            label = str(inst.get("InstanceName") or settings.get(f"Instance.{iid}.Name") or iid).strip()
+            ctrl = str(inst.get("CurrentControllerName") or "").strip()
+            tasks = [{
+                "name": t.get("name", "?"),
+                "type": t.get("entry", ""),
+                "enabled": bool(t.get("default_check")),
+                "detail": f"×{t['repeat_count']}" if t.get("repeatable") and t.get("repeat_count", 1) != 1 else "",
+            } for t in inst.get("TaskItems") or []]
+            title = f"任务列表（{ctrl}）" if ctrl else "任务列表"
+            out.append({
+                "value": iid,
+                "label": label,
+                "current": (iid == last_active) if last_active else (idx == 0),
+                "groups": [{"title": title, "tasks": tasks}],
+            })
+        if out:
+            return out
+
+    # 兼容旧版 MFAAvalonia（单配置 config/*.json）
     configs = []
     for p in sorted(glob.glob(os.path.join(folder, "config", "*.json"))):
         d = read_jsonc(p)
         if isinstance(d, dict) and "TaskItems" in d:
             stem = os.path.splitext(os.path.basename(p))[0]
             name = "Default" if stem == "config" else stem
+            tasks = [{"name": t.get("name", "?"), "type": t.get("entry", ""), "enabled": bool(t.get("default_check")),
+                      "detail": ""} for t in d.get("TaskItems") or []]
             configs.append({"value": name, "label": name, "current": name == "Default",
-                            "groups": groups if name == "Default" else []})
-    return configs or [{"value": "Default", "label": "Default", "current": True, "groups": groups}]
+                            "groups": [{"title": "任务列表", "tasks": tasks}]})
+    return configs
 
 
 def _mxu_configs(folder):
@@ -313,7 +572,7 @@ def configs(app):
     return []
 
 
-# ================================================================ 日志：主日志与运行动态
+# ================================================================ 日志：主日志、运行动态与报错截图
 def primary_logs(app):
     """按“对用户最有用”排序的日志文件"""
     f, kind = app["folder"], app["kind"]
@@ -339,10 +598,44 @@ def activity_source(app):
     return None
 
 
+def error_screenshots(app, limit=8):
+    """扫描应用目录中的报错现场截图（debug/on_error、debug/error 等），按最新时间倒序返回"""
+    folder = app.get("folder", "")
+    if not folder or not os.path.isdir(folder):
+        return []
+    exts = ("*.png", "*.jpg", "*.jpeg", "*.webp")
+    found = []
+    seen = set()
+    for sub in (("debug", "on_error"), ("debug", "error"), ("debug", "dumps")):
+        d = os.path.join(folder, *sub)
+        if not os.path.isdir(d):
+            continue
+        for ext in exts:
+            for p in glob.glob(os.path.join(d, ext)):
+                np = os.path.normcase(os.path.abspath(p))
+                if np in seen or not os.path.isfile(p):
+                    continue
+                seen.add(np)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                found.append({
+                    "path": p,
+                    "name": os.path.basename(p),
+                    "rel": os.path.relpath(p, folder),
+                    "mtime": st.st_mtime,
+                    "size": st.st_size,
+                })
+    found.sort(key=lambda x: x["mtime"], reverse=True)
+    return found[:limit]
+
+
 _TS = r"^\[(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?:\.\d+)?\]"
 RE_MAA = re.compile(_TS + r".*?append_callback \| (TaskChainStart|TaskChainCompleted|TaskChainError|TaskChainStopped|"
                     r"AllTasksCompleted|TaskChainExtraInfo)\s*(\{.*\})?", re.M)
 RE_MAA_START = re.compile(_TS + r".*MaaCore Process Start", re.M)
+RE_FW_BOOT = re.compile(_TS + r".*?\]\s*Version (v[\w.\-]+)", re.M)
 RE_FW_START = re.compile(_TS + r".*?task start:\s*\[cb_detail=(\{.*?\})\]", re.M)
 RE_FW_END = re.compile(_TS + r".*?task end:\s*\[cb_detail=(\{.*?\})\]\s*\[ret=(\w+)\]", re.M)
 
@@ -421,9 +714,10 @@ def _activity(app, since=0):
                    "stop": f"{name} 已停止", "all": "全部任务完成"}[k]
             events.append((m.start(), _ts(m.group(1)), k, txt))
     else:
-        _, by_entry = pi_task_labels(app["folder"])
-        by_name, _ = pi_task_labels(app["folder"])
+        by_name, by_entry = pi_task_labels(app["folder"])
         label = lambda e: by_entry.get(e) or by_name.get(e) or e
+        for m in RE_FW_BOOT.finditer(text):
+            events.append((m.start(), _ts(m.group(1)), "boot", f"MaaFramework {m.group(2)} 已启动"))
         for m in RE_FW_START.finditer(text):
             try:
                 e = json.loads(m.group(2)).get("entry", "")

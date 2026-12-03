@@ -9,6 +9,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const S = {
   apps: [], kinds: {}, settings: {}, running: {}, seq: null, now: Date.now() / 1000,
   page: 'home', detailId: null, lastEvt: 0, sig: '', version: '', config: '',
+  checkingUpdates: false, checkingApp: null, advOpen: {},
   log: { appId: null, files: [], path: null, lines: [], truncated: false, level: 'all', q: '', follow: true },
 };
 
@@ -75,7 +76,10 @@ function versionText(a) {
 }
 function selectedConfig(a) {
   const cs = a.configs || [];
-  return cs.find(c => c.value === a.profile) || cs.find(c => c.current) || cs[0] || null;
+  const prof = (a.profile || '').toLowerCase();
+  return cs.find(c => c.value === a.profile)
+    || (prof ? cs.find(c => (c.value || '').toLowerCase() === prof || (c.label || '').toLowerCase() === prof) : null)
+    || cs.find(c => c.current) || cs[0] || null;
 }
 async function call(fn, ...args) {
   try { return await api()[fn](...args); }
@@ -92,7 +96,7 @@ function applyTheme() {
     `<span>${pref === 'system' ? '跟随系统' : dark ? '深色' : '浅色'}</span>`;
   api().set_title_theme(dark);
 }
-darkQuery.addEventListener('change', () => S.apps.length && applyTheme());
+darkQuery.addEventListener('change', () => S.version && applyTheme());
 async function setTheme(t) {
   S.settings.theme = t;
   applyTheme();
@@ -138,12 +142,14 @@ async function poll() {
     const oldRunning = Object.keys(S.running).sort().join();
     applyState(st);
     const newRunning = Object.keys(S.running).sort().join();
-    const cur = Object.entries(S.running).map(([k, v]) => k + ':' + (v.current || '')).sort().join();
+    const cur = Object.entries(S.running).map(([k, v]) => k + ':' + (v.current || '') + ':' + (v.updating ? 1 : 0)).sort().join();
     const sig = newRunning + '|' + cur + '|' + JSON.stringify(S.seq);
     if (sig !== S.sig) {
       S.sig = sig;
       if (oldRunning !== newRunning) await reloadApps();   // 运行记录可能变了
-      if (S.page !== 'logs') render(true);
+      const ae = document.activeElement;
+      const typing = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ae.id !== 'log-q';
+      if (S.page !== 'logs' && !typing) render(true);
       else renderNav();
     }
   } catch (e) { console.error(e); }
@@ -169,6 +175,8 @@ function renderNav() {
 function render(keepScroll) {
   const main = $('#main');
   const top = main.scrollTop;
+  const adv = $('details.adv', main);
+  if (adv && S.page === 'detail' && S.detailId) S.advOpen[S.detailId] = adv.open;
   renderNav();
   let html = '';
   if (S.page === 'home') html = pageHome();
@@ -185,7 +193,7 @@ function render(keepScroll) {
 }
 
 function afterRender() {
-  if (S.page === 'detail') { loadMiniLog(); loadActivity(); }
+  if (S.page === 'detail') { loadMiniLog(); loadActivity(); loadScreenshots(); }
   if (S.page === 'seq') bindDrag();
   if (S.page === 'logs') { renderLogBody(true); }
 }
@@ -230,7 +238,7 @@ function pageHome() {
   if (!S.apps.length) return pageWelcome();
   const runningApps = S.apps.filter(a => isRunning(a.id));
   const todayStart = new Date(new Date().toDateString()) / 1000;
-  const todayRuns = S.apps.reduce((n, a) => n + (a.last_run && a.last_run.start >= todayStart ? 1 : 0), 0)
+  const todayRuns = S.apps.reduce((n, a) => n + (a.history || []).filter(r => r.start >= todayStart).length, 0)
     + runningApps.length;
   const seqApps = S.apps.filter(a => a.in_sequence);
   let seqText = `${seqApps.length} 个已勾选`;
@@ -244,6 +252,7 @@ function pageHome() {
         <h1>${greeting()}</h1>
         <div class="lead">${S.apps.length} 个自动化程序${runningApps.length ? ` · <b style="color:var(--success)">${runningApps.length} 个正在运行</b>` : ' · 都在休息'}</div>
       </div>
+      <button class="btn" data-act="check-updates" ${S.checkingUpdates ? 'disabled' : ''}>${icon('refresh', S.checkingUpdates ? 'spin' : '')}${S.checkingUpdates ? '检查中…' : '检查更新'}</button>
       <button class="btn" data-act="scan">${icon('scan')}扫描文件夹</button>
       <button class="btn primary" data-act="add">${icon('plus')}添加应用</button>
     </div>
@@ -267,15 +276,18 @@ function pageHome() {
 
 function appCard(a) {
   const run = S.running[a.id];
+  const upd = a.update;
   const last = run
-    ? `${icon('activity')}<span>${run.current ? `正在 <b>${esc(run.current)}</b> · ` : ''}已运行 <b data-since="${run.since || S.now}"></b></span>`
+    ? `${icon('activity')}<span>${run.updating ? '<b>正在更新重启…</b> · ' : run.current ? `正在 <b>${esc(run.current)}</b> · ` : ''}已运行 <b data-since="${run.since || S.now}"></b></span>`
     : a.last_run ? `${icon('clock')}<span>上次 ${fmtWhen(a.last_run.start)} · ${fmtDur(a.last_run.end - a.last_run.start)}</span>`
       : `${icon('clock')}<span>还没有运行记录</span>`;
+  const pillCls = run ? (run.updating ? 'updating' : 'on') : '';
+  const pillText = run ? (run.updating ? '更新中' : '运行中') : '未运行';
   return `<div class="app-card" style="${accentStyle(a)}" data-act="open" data-id="${a.id}">
     <div class="cover">
       ${a.icon ? `<img class="cover-blur" src="${a.icon}" alt="">` : ''}
       ${appIcon(a, 'cover-icon')}
-      <span class="pill ${run ? 'on' : ''}"><i class="dot"></i>${run ? '运行中' : '未运行'}</span>
+      <span class="pill ${pillCls}"><i class="dot"></i>${pillText}</span>
     </div>
     <div class="card-body">
       <div class="card-title">${esc(a.name)}</div>
@@ -283,6 +295,7 @@ function appCard(a) {
       <div class="tags">
         <span class="tag accent">${esc(a.kind_label)}</span>
         ${versionText(a) ? `<span class="tag">${esc(versionText(a))}</span>` : ''}
+        ${upd && upd.has_update ? `<span class="tag update" title="来源：${esc(upd.source)} · 点击卡片查看">${icon('download')}可更新 ${esc(upd.latest)}</span>` : ''}
         ${selectedConfig(a) ? `<span class="tag">${icon('layers')}${esc(selectedConfig(a).label)}</span>` : ''}
         ${!a.exists ? `<span class="tag" style="color:var(--danger)">${icon('alert')}程序不存在</span>` : ''}
       </div>
@@ -301,16 +314,22 @@ function pageDetail() {
   if (!a) { S.page = 'home'; return pageHome(); }
   const k = a.kind_info || {};
   const run = S.running[a.id];
+  const upd = a.update;
+  const checking = S.checkingApp === a.id || S.checkingUpdates;
+  const pillCls = run ? (run.updating ? 'updating' : 'on') : '';
+  const pillText = run ? (run.updating ? '更新中' : '运行中') : '未运行';
   return `<div class="page" style="${accentStyle(a)}">
     <section class="hero" style="${accentStyle(a)}">
       ${a.icon ? `<img class="hero-blur" src="${a.icon}" alt=""><img class="hero-art" src="${a.icon}" alt="">` : ''}
       <div class="hero-top">
         <button class="icon-btn glass" data-act="nav" data-page="home" title="返回">${icon('back')}</button>
         <div class="spacer"></div>
+        ${a.repo && a.repo.github ? `<button class="icon-btn glass" data-act="url" data-v="${esc(a.repo.github)}" title="打开 GitHub 仓库">${icon('github')}</button>` : ''}
+        ${(a.repo && (a.repo.github || a.repo.mirrorchyan_rid)) ? `<button class="icon-btn glass" data-act="check-update" data-id="${a.id}" title="检查更新" ${checking ? 'disabled' : ''}>${icon('refresh', checking ? 'spin' : '')}</button>` : ''}
         <button class="icon-btn glass" data-act="menu" data-id="${a.id}" title="更多">${icon('more')}</button>
       </div>
       <div class="hero-main">
-        <h1>${esc(a.name)} <span class="pill ${run ? 'on' : ''}"><i class="dot"></i>${run ? '运行中' : '未运行'}</span></h1>
+        <h1>${esc(a.name)} <span class="pill ${pillCls}"><i class="dot"></i>${pillText}</span></h1>
         <div class="sub">${esc(a.subtitle || '')}</div>
         <div class="tags">
           <span class="tag">${esc(a.kind_label)}</span>
@@ -320,7 +339,7 @@ function pageDetail() {
         <div class="hero-actions">
           ${run
             ? `<button class="btn lg danger" data-act="stop" data-id="${a.id}">${icon('stop')}停止运行</button>
-               <span class="hero-run">${icon('activity')}${run.current ? `正在 <b>${esc(run.current)}</b> · ` : ''}已运行 <b data-since="${run.since || S.now}"></b>${run.locked ? ' · 管理员权限' : ''}</span>`
+               <span class="hero-run">${icon('activity')}${run.updating ? '<b>正在更新重启…</b> · ' : run.current ? `正在 <b>${esc(run.current)}</b> · ` : ''}已运行 <b data-since="${run.since || S.now}"></b>${run.locked ? ' · 管理员权限' : ''}</span>`
             : `<button class="btn lg accent" data-act="launch" data-id="${a.id}" ${a.exists ? '' : 'disabled'}>${icon('play')}开始运行</button>
                ${!a.exists ? `<span class="hero-run" style="color:var(--danger)">${icon('alert')}找不到 ${esc(a.exe)}</span>` : ''}`}
           <button class="btn ghost" data-act="folder" data-id="${a.id}">${icon('folder')}打开目录</button>
@@ -328,16 +347,25 @@ function pageDetail() {
       </div>
     </section>
 
+    ${upd && upd.has_update ? `<div class="update-banner">
+      <div class="opt-ic">${icon('download')}</div>
+      <div class="ub-txt">
+        <div class="ub-title">发现新版本 ${esc(upd.latest)} <span class="tag">${esc(upd.source || '远端')}</span>${upd.current ? `<span class="faint" style="font-size:12.5px;font-weight:400">当前 ${esc(upd.current)}</span>` : ''}</div>
+        ${upd.note ? `<div class="ub-note">${esc(upd.note)}</div>` : ''}
+      </div>
+      ${upd.url ? `<button class="btn" data-act="url" data-v="${esc(upd.url)}">${icon('external')}查看发布页</button>` : ''}
+    </div>` : ''}
+
     <div class="detail-grid">
       <div class="stack">
         <div class="card card-pad">
           <div class="card-h">${icon('settings')}<h2>启动选项</h2></div>
           ${k.profile ? profileChips(a, k) : ''}
           ${optRow(a, 'autorun', 'zap', '启动后自动执行任务', a.kind === 'maa_wpf' ? '关闭时会跳过 MAA 的“启动后直接运行”' : '以自动模式启动，直接开始所选实例的任务', !k.autorun)}
-          ${optRow(a, 'quit_after', 'check', '任务完成后自动退出', k.quit ? '配合顺序执行使用，退出后自动轮到下一个' : '请在该程序自己的设置中开启', !k.quit || (a.kind === 'mxu' && !a.autorun))}
+          ${optRow(a, 'quit_after', 'check', '任务完成后自动退出', k.quit ? '配合顺序执行使用，退出后自动轮到下一个' : '请在该程序自己的设置中开启', !k.quit || ((a.kind === 'mxu' || a.kind === 'mfa') && !a.autorun))}
           ${optRow(a, 'in_sequence', 'route', '加入顺序执行队列', '在“顺序执行”页面统一按顺序运行')}
           ${optRow(a, 'admin', 'shield', '以管理员身份运行', '部分游戏的 PC 端需要，启动时会弹出 UAC 确认')}
-          <details class="adv">
+          <details class="adv" ${S.advOpen[a.id] ? 'open' : ''}>
             <summary>${icon('chevron')}高级选项</summary>
             <div class="form-row" style="margin-top:12px">
               <label>额外启动参数</label>
@@ -357,6 +385,7 @@ function pageDetail() {
             <span class="faint" style="font-size:12px" id="act-src"></span></div>
           <div id="activity"><div class="faint">读取中…</div></div>
         </div>
+        <div id="shots-card"></div>
         <div class="card card-pad">
           <div class="card-h">${icon('clock')}<h2>运行记录</h2></div>
           ${historyBlock(a)}
@@ -467,6 +496,52 @@ async function loadMiniLog() {
   } catch (e) { box.innerHTML = `<div class="faint">读取失败：${esc(e.message || e)}</div>`; }
 }
 
+async function loadScreenshots() {
+  const a = appById(S.detailId);
+  const host = $('#shots-card');
+  if (!a || !host) return;
+  let list;
+  try { list = await api().screenshots(a.id); } catch { return; }
+  if (S.page !== 'detail' || S.detailId !== a.id || !$('#shots-card')) return;
+  if (!list || !list.length) { host.innerHTML = ''; return; }
+  const thumbs = await Promise.all(list.map(async s => {
+    try { return { ...s, src: await api().read_screenshot(s.path, true) }; }
+    catch { return { ...s, src: '' }; }
+  }));
+  if (S.page !== 'detail' || S.detailId !== a.id || !$('#shots-card')) return;
+  host.innerHTML = `<div class="card card-pad">
+    <div class="card-h">${icon('image')}<h2>报错现场截图</h2><div class="spacer"></div>
+      <span class="faint" style="font-size:12px">最近 ${thumbs.length} 张</span></div>
+    <div class="shots-grid">${thumbs.map(s => `
+      <button class="shot-card" data-act="view-shot" data-path="${esc(s.path)}" data-name="${esc(s.name)}" data-mtime="${s.mtime}" data-size="${s.size}" title="${esc(s.rel)}">
+        ${s.src ? `<img class="shot-img" src="${s.src}" alt="">` : `<div class="shot-img"></div>`}
+        <div class="shot-meta">${esc(fmtWhen(s.mtime))}</div>
+      </button>`).join('')}</div>
+  </div>`;
+}
+
+async function viewScreenshot(path, name, mtime, size) {
+  modal(`<h2>${esc(name || '报错截图')}</h2>
+    <div class="lead">${fmtWhen(Number(mtime))} · ${fmtSize(Number(size || 0))}</div>
+    <div id="shot-stage" class="faint" style="padding:32px 0;text-align:center">加载原图中…</div>
+    <div class="modal-foot">
+      <button class="btn" id="sh-reveal">${icon('folder')}在文件夹中定位</button>
+      <button class="btn primary" id="sh-close">关闭</button>
+    </div>`, async m => {
+    m.classList.add('modal-wide');
+    $('#sh-close', m).onclick = closeModal;
+    $('#sh-reveal', m).onclick = () => call('reveal_file', path);
+    try {
+      const src = await call('read_screenshot', path, false);
+      const st = $('#shot-stage', m);
+      if (st) st.outerHTML = `<img class="shot-full" src="${src}" alt="">`;
+    } catch (e) {
+      const st = $('#shot-stage', m);
+      if (st) st.textContent = `加载失败：${e.message || e}`;
+    }
+  });
+}
+
 /* ---------------------------------------------------------- 顺序执行 */
 function pageSeq() {
   const seq = S.seq;
@@ -493,7 +568,7 @@ function pageSeq() {
               <span class="q-grip">${icon('grip')}</span>
               <span class="q-num">${i + 1}</span>
               ${a.icon ? `<img class="q-icon" src="${a.icon}" alt="">` : ''}
-              <div class="q-txt"><b>${esc(a.name)}</b><small>${esc(a.profile ? `${a.kind_info.profile || '配置'}：${a.profile}` : a.kind_label)}${a.quit_after || a.kind !== 'mxu' ? '' : ' · 未开启完成后退出'}</small></div>
+              <div class="q-txt"><b>${esc(a.name)}</b><small>${esc(a.profile ? `${a.kind_info.profile || '配置'}：${selectedConfig(a)?.label || a.profile}` : a.kind_label)}${a.quit_after || !['mxu', 'mfa'].includes(a.kind) ? '' : ' · 未开启完成后退出'}</small></div>
               <label class="switch"><input type="checkbox" data-field="in_sequence" data-id="${a.id}" ${a.in_sequence ? 'checked' : ''} ${active ? 'disabled' : ''}><span></span></label>
             </div>`).join('')}
         </div>
@@ -657,8 +732,23 @@ const REPOS = [
 ];
 function pageSettings() {
   const t = S.settings.theme || 'system';
+  const closeToTray = S.settings.close_to_tray !== false;
+  const desktopNotify = S.settings.desktop_notify !== false;
+  const repoMap = new Map();
+  for (const a of S.apps) {
+    if (a.repo && a.repo.github) {
+      repoMap.set(a.repo.github.toLowerCase(), { name: a.name, desc: a.subtitle || a.kind_label, url: a.repo.github, icon: a.icon });
+    }
+  }
+  for (const [n, d, u] of REPOS) {
+    if (!repoMap.has(u.toLowerCase())) {
+      const a = S.apps.find(x => x.name === n);
+      repoMap.set(u.toLowerCase(), { name: n, desc: d, url: u, icon: a && a.icon });
+    }
+  }
+  const repoList = [...repoMap.values()];
   return `<div class="page">
-    <div class="page-head"><div class="grow"><h1>设置</h1><div class="lead">外观与关于。</div></div></div>
+    <div class="page-head"><div class="grow"><h1>设置</h1><div class="lead">外观、系统托盘、通知与关于。</div></div></div>
     <div class="set-grid">
       <div class="stack">
         <div class="card card-pad">
@@ -671,6 +761,23 @@ function pageSettings() {
           <div class="hint">${icon('info')}<span>每个应用的主题色默认取自它的图标，可在应用详情页的“⋯ → 编辑信息”中修改。</span></div>
         </div>
         <div class="card card-pad">
+          <div class="card-h">${icon('bell')}<h2>托盘与通知</h2></div>
+          <div class="opt-row">
+            <div class="opt-ic">${icon('layers')}</div>
+            <div class="opt-txt"><div class="opt-t">关闭窗口时最小化到系统托盘</div><div class="opt-d">挂机时保持后台监控，单击托盘图标恢复窗口，右键可退出</div></div>
+            <label class="switch"><input type="checkbox" data-setting="close_to_tray" ${closeToTray ? 'checked' : ''}><span></span></label>
+          </div>
+          <div class="opt-row">
+            <div class="opt-ic">${icon('bell')}</div>
+            <div class="opt-txt"><div class="opt-t">Windows 桌面通知</div><div class="opt-d">程序退出、顺序执行完成或发现更新时发送系统提醒</div></div>
+            <label class="switch"><input type="checkbox" data-setting="desktop_notify" ${desktopNotify ? 'checked' : ''}><span></span></label>
+          </div>
+          <div class="row" style="margin-top:12px">
+            <button class="btn" data-act="test-notify">${icon('bell')}发送测试通知</button>
+            <button class="btn ghost" data-act="quit-app">${icon('power')}退出 MaaHub</button>
+          </div>
+        </div>
+        <div class="card card-pad">
           <div class="card-h">${icon('file')}<h2>数据</h2></div>
           <div class="field-l">应用列表与设置保存在</div>
           <div class="code">${esc(S.config)}</div>
@@ -679,12 +786,9 @@ function pageSettings() {
       </div>
       <div class="card card-pad">
         <div class="card-h">${icon('github')}<h2>关于</h2><div class="spacer"></div><span class="faint">MaaHub v${esc(S.version)}</span></div>
-        ${REPOS.map(([n, d, u]) => {
-          const a = S.apps.find(x => x.name === n);
-          return `<div class="link-row" data-act="url" data-v="${u}">
-            ${a && a.icon ? `<img src="${a.icon}" alt="">` : `<div class="opt-ic">${icon('code')}</div>`}
-            <div class="grow"><b>${n}</b><small>${d}</small></div>${icon('external')}</div>`;
-        }).join('')}
+        ${repoList.map(r => `<div class="link-row" data-act="url" data-v="${esc(r.url)}">
+          ${r.icon ? `<img src="${r.icon}" alt="">` : `<div class="opt-ic">${icon('code')}</div>`}
+          <div class="grow"><b>${esc(r.name)}</b><small>${esc(r.desc)}</small></div>${icon('external')}</div>`).join('')}
       </div>
     </div>
   </div>`;
@@ -842,6 +946,50 @@ async function updateField(id, field, value) {
   if (i >= 0) S.apps[i] = v;
   render(true);
 }
+async function checkOneUpdate(id) {
+  const a = appById(id);
+  if (!a || S.checkingApp) return;
+  S.checkingApp = id;
+  render(true);
+  try {
+    const r = await call('check_update', id, true);
+    a.update = r;
+    if (r.status === 'ok') {
+      toast(r.has_update ? 'info' : 'success', r.has_update
+        ? `${a.name} 发现新版本 ${r.latest}（来源：${r.source}）`
+        : `${a.name} 已是最新版本（${r.latest || r.current}）`);
+    } else if (r.status === 'unsupported') {
+      toast('info', `${a.name} 未配置更新源`);
+    } else {
+      toast('error', `${a.name} 检查更新失败：${r.error || '网络异常'}`);
+    }
+  } finally {
+    S.checkingApp = null;
+    render(true);
+  }
+}
+async function checkAllUpdates() {
+  if (S.checkingUpdates) return;
+  S.checkingUpdates = true;
+  render(true);
+  try {
+    const map = await call('check_update', null, true);
+    let ups = 0, errs = 0;
+    for (const a of S.apps) {
+      if (map[a.id]) {
+        a.update = map[a.id];
+        if (a.update.has_update) ups++;
+        else if (a.update.status === 'error') errs++;
+      }
+    }
+    if (ups) toast('info', `检查完成：发现 ${ups} 个程序有新版本`);
+    else if (errs) toast('error', `检查完成：有 ${errs} 个程序未能连上更新源`);
+    else toast('success', '全部程序均已是最新版本');
+  } finally {
+    S.checkingUpdates = false;
+    render(true);
+  }
+}
 
 document.addEventListener('click', async e => {
   const el = e.target.closest('[data-act]');
@@ -858,6 +1006,15 @@ document.addEventListener('click', async e => {
     case 'open-logs': go('logs', id); break;
     case 'add': editDialog(null); break;
     case 'scan': scanDialog(); break;
+    case 'check-updates': checkAllUpdates(); break;
+    case 'check-update': checkOneUpdate(id); break;
+    case 'view-shot': viewScreenshot(el.dataset.path, el.dataset.name, el.dataset.mtime, el.dataset.size); break;
+    case 'test-notify': {
+      const ok = await call('test_notification');
+      toast(ok ? 'success' : 'error', ok ? '已发送测试通知，请查看右下角系统提示' : '系统托盘未就绪，无法发送通知');
+      break;
+    }
+    case 'quit-app': await call('quit_app'); break;
     case 'seq-start': {
       const names = S.apps.filter(a => a.in_sequence).map((a, i) => `${i + 1}. ${a.name}`).join('\n');
       if (await confirmBox('开始顺序执行？', `将依次运行：\n${names}`, '开始')) await call('seq_start');
@@ -896,6 +1053,10 @@ document.addEventListener('click', async e => {
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.matches('input[type=checkbox][data-field]')) updateField(t.dataset.id, t.dataset.field, t.checked);
+  else if (t.matches('input[type=checkbox][data-setting]')) {
+    S.settings[t.dataset.setting] = t.checked;
+    await call('set_setting', t.dataset.setting, t.checked);
+  }
   else if (t.matches('input[data-field]')) updateField(t.dataset.id, t.dataset.field, t.value);
   else if (t.matches('[data-act-change="log-file"]')) { S.log.path = t.value; await readLog(); renderLogBody(true); }
   else if (t.id === 'log-follow') S.log.follow = t.checked;

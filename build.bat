@@ -16,7 +16,7 @@ echo [3/3] 打包...
 rem 注意：PyInstaller 会相对 spec 文件所在目录（build\）解析路径，所以图标和 web 用绝对路径
 set "ROOT=%~dp0"
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --name MaaHub ^
-    --icon "%ROOT%maahub.ico" --add-data "%ROOT%web;web" --exclude-module tkinter ^
+    --icon "%ROOT%maahub.ico" --add-data "%ROOT%web;web" --add-data "%ROOT%maahub.ico;." --exclude-module tkinter ^
     --distpath dist --workpath build --specpath build app.py || goto :error
 
 rem 便携版只放 exe 和使用说明（排除 requirements.txt）
