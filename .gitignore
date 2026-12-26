@@ -13,3 +13,6 @@ dist/
 *.spec
 MaaHub.exe
 *.zip
+
+# 本地图标源图
+maahub.jpg

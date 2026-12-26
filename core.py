@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from ctypes import wintypes
+from datetime import datetime, timedelta
 
 import integrations
 
@@ -44,6 +45,7 @@ EXE_BLACKLIST = re.compile(r"(updater|maapicli|uninst|setup|crashpad|dependency)
 UPDATER_RE = re.compile(r"(updater|update|applier)", re.I)
 EXIT_GRACE_SEC = 6.0
 UPDATE_GRACE_SEC = 120.0
+SCHEDULE_WINDOW_SEC = 90.0
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -446,12 +448,81 @@ def new_app(name, folder, kind=None, exe=None, subtitle=""):
     }
 
 
+def normalize_schedule_time(raw):
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(raw or ""))
+    if not m:
+        raise ValueError("时间格式无效，请使用 HH:MM")
+    h, mi = int(m.group(1)), int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        raise ValueError("时间超出范围（00:00 - 23:59）")
+    return f"{h:02d}:{mi:02d}"
+
+
+def new_schedule(name="", time_str="04:05", days=None, mode="sequence", app_ids=None, enabled=True):
+    t_norm = normalize_schedule_time(time_str)
+    if days is None:
+        norm_days = [0, 1, 2, 3, 4, 5, 6]
+    else:
+        norm_days = sorted({int(d) for d in days if isinstance(d, int) or str(d).isdigit()} & set(range(7)))
+    mode = "custom" if mode == "custom" else "sequence"
+    seen = set()
+    norm_ids = []
+    for aid in (app_ids or []):
+        if isinstance(aid, str) and aid and aid not in seen:
+            seen.add(aid)
+            norm_ids.append(aid)
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "name": (name or "").strip() or "定时执行",
+        "enabled": bool(enabled),
+        "time": t_norm,
+        "days": norm_days,
+        "mode": mode,
+        "app_ids": norm_ids,
+        "last_fired": None,
+        "last_date": "",
+        "last_status": "",
+        "last_note": "",
+    }
+
+
+def next_schedule_run(sched, now=None):
+    """计算定时计划下一次触发的 Unix 时间戳；未启用或无效返回 None"""
+    if not sched or not sched.get("enabled"):
+        return None
+    try:
+        t_norm = normalize_schedule_time(sched.get("time"))
+    except ValueError:
+        return None
+    h, mi = map(int, t_norm.split(":"))
+    now_dt = datetime.fromtimestamp(time.time() if now is None else now)
+    days = sched.get("days") or []
+    last_date = sched.get("last_date") or ""
+    if days:
+        for offset in range(8):
+            cand_day = now_dt.date() + timedelta(days=offset)
+            if cand_day.weekday() not in days:
+                continue
+            cand = datetime(cand_day.year, cand_day.month, cand_day.day, h, mi)
+            if cand <= now_dt:
+                continue
+            if cand.strftime("%Y-%m-%d") == last_date:
+                continue
+            return cand.timestamp()
+        return None
+    # 仅执行一次（days 为空）
+    cand = datetime(now_dt.year, now_dt.month, now_dt.day, h, mi)
+    if cand <= now_dt or cand.strftime("%Y-%m-%d") == last_date:
+        cand += timedelta(days=1)
+    return cand.timestamp()
+
+
 class Hub:
     """全部运行时状态，线程安全"""
 
     def __init__(self):
         self.lock = threading.RLock()
-        self.apps, self.settings = self._load()
+        self.apps, self.settings, self.schedules = self._load()
         self.running = {}        # id -> [pid]
         self.locked = {}         # id -> 进程权限更高，无法由 MaaHub 结束
         self.updating = {}       # id -> 进程暂时消失但疑似正在更新重启
@@ -476,14 +547,36 @@ class Hub:
                 m = re.fullmatch(r"(.+?)（(.+)）", a.get("name", ""))
                 if m and not a.get("subtitle"):
                     a["name"], a["subtitle"] = m.group(1), m.group(2)
-            return apps, data.get("settings", {})
-        return [], {}  # 首次运行：不预置任何应用，由用户自己添加
+            schedules = []
+            for raw in data.get("schedules") or []:
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    base = new_schedule(
+                        raw.get("name", ""),
+                        raw.get("time", "04:05"),
+                        raw.get("days"),
+                        raw.get("mode", "sequence"),
+                        raw.get("app_ids"),
+                        raw.get("enabled", True),
+                    )
+                except ValueError:
+                    continue
+                if raw.get("id"):
+                    base["id"] = str(raw["id"])
+                for k in ("last_fired", "last_date", "last_status", "last_note"):
+                    if k in raw:
+                        base[k] = raw[k]
+                schedules.append(base)
+            return apps, data.get("settings", {}), schedules
+        return [], {}, []  # 首次运行：不预置任何应用，由用户自己添加
 
     def save(self):
         with self.lock:
             tmp = CONFIG_PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"version": 2, "apps": self.apps, "settings": self.settings},
+                json.dump({"version": 2, "apps": self.apps, "settings": self.settings,
+                           "schedules": self.schedules},
                           f, ensure_ascii=False, indent=2)
             os.replace(tmp, CONFIG_PATH)
 
@@ -575,6 +668,7 @@ class Hub:
             try:
                 self.refresh()
                 self._seq_step()
+                self._sched_step()
             except Exception as e:  # 后台线程不能死
                 self.notify("error", f"监控出错：{e}")
 
@@ -629,13 +723,18 @@ class Hub:
         threading.Thread(target=later, daemon=True).start()
 
     # ---------- 顺序执行
-    def start_sequence(self):
+    def start_sequence(self, app_ids=None, source=None):
         with self.lock:
-            ids = [a["id"] for a in self.apps if a.get("in_sequence")]
+            if app_ids is None:
+                ids = [a["id"] for a in self.apps if a.get("in_sequence")]
+            else:
+                valid = {a["id"] for a in self.apps}
+                ids = [i for i in app_ids if i in valid]
             if not ids:
                 raise ValueError("没有勾选任何应用")
             self.seq = {
                 "active": True, "started": time.time(), "finished": None,
+                "source": source or "",
                 "steps": [{"id": i, "name": self.get(i)["name"], "state": "wait",
                            "start": None, "end": None, "note": ""} for i in ids],
             }
@@ -687,6 +786,135 @@ class Hub:
             with self.lock:
                 nxt["state"], nxt["end"], nxt["note"] = "fail", time.time(), str(e)
             self._seq_step()
+
+    # ---------- 定时启动 / 每日定时队列
+    def get_schedule(self, sid):
+        with self.lock:
+            s = next((x for x in self.schedules if x["id"] == sid), None)
+            if s is None:
+                raise KeyError("定时计划不存在")
+            return s
+
+    def save_schedule(self, data):
+        with self.lock:
+            sid = data.get("id")
+            if sid:
+                s = self.get_schedule(sid)
+                old_time = s["time"]
+                updated = new_schedule(
+                    data.get("name", s["name"]),
+                    data.get("time", s["time"]),
+                    data.get("days") if "days" in data else s["days"],
+                    data.get("mode", s["mode"]),
+                    data.get("app_ids") if "app_ids" in data else s["app_ids"],
+                    data.get("enabled", s["enabled"]),
+                )
+                s.update({k: updated[k] for k in ("name", "time", "days", "mode", "app_ids", "enabled")})
+                if s["time"] != old_time:
+                    s["last_date"] = ""
+            else:
+                s = new_schedule(
+                    data.get("name", ""),
+                    data.get("time", "04:05"),
+                    data.get("days"),
+                    data.get("mode", "sequence"),
+                    data.get("app_ids"),
+                    data.get("enabled", True),
+                )
+                self.schedules.append(s)
+            self.schedules.sort(key=lambda x: x["time"])
+            self.save()
+            return dict(s)
+
+    def delete_schedule(self, sid):
+        with self.lock:
+            self.schedules.remove(self.get_schedule(sid))
+            self.save()
+
+    def toggle_schedule(self, sid, enabled):
+        with self.lock:
+            s = self.get_schedule(sid)
+            s["enabled"] = bool(enabled)
+            self.save()
+            return dict(s)
+
+    def _schedule_targets(self, sched):
+        if sched.get("mode") == "custom":
+            valid = {a["id"] for a in self.apps}
+            return [i for i in (sched.get("app_ids") or []) if i in valid]
+        return [a["id"] for a in self.apps if a.get("in_sequence")]
+
+    def run_schedule_now(self, sid):
+        with self.lock:
+            s = self.get_schedule(sid)
+            if self.seq and self.seq["active"]:
+                raise RuntimeError("已有顺序执行正在进行，请先等待完成或取消")
+            ids = self._schedule_targets(s)
+            if not ids:
+                raise ValueError("该定时计划没有可执行的应用")
+            name = s["name"]
+            s["last_fired"] = time.time()
+            s["last_status"] = "ok"
+            s["last_note"] = f"手动触发（{len(ids)} 个应用）"
+            self.save()
+        self.start_sequence(app_ids=ids, source=name)
+
+    def _sched_step(self, now=None):
+        now = time.time() if now is None else now
+        dt = datetime.fromtimestamp(now)
+        today = dt.strftime("%Y-%m-%d")
+        weekday = dt.weekday()
+        to_start = None
+        pending_notes = []
+        changed = False
+        with self.lock:
+            for s in self.schedules:
+                if not s.get("enabled"):
+                    continue
+                if s.get("last_date") == today:
+                    continue
+                days = s.get("days") or []
+                if days and weekday not in days:
+                    continue
+                try:
+                    h, mi = map(int, s["time"].split(":"))
+                except ValueError:
+                    continue
+                target_dt = dt.replace(hour=h, minute=mi, second=0, microsecond=0)
+                delta = (dt - target_dt).total_seconds()
+                if not (0 <= delta < SCHEDULE_WINDOW_SEC):
+                    continue
+                # 命中触发窗口
+                s["last_fired"] = now
+                s["last_date"] = today
+                if not days:
+                    s["enabled"] = False
+                changed = True
+                if (self.seq and self.seq["active"]) or to_start is not None:
+                    s["last_status"] = "skipped"
+                    s["last_note"] = "已有顺序执行正在进行，本次跳过"
+                    pending_notes.append(("info", f"定时计划「{s['name']}」跳过：已有队列正在运行", False))
+                    continue
+                ids = self._schedule_targets(s)
+                if not ids:
+                    s["last_status"] = "error"
+                    s["last_note"] = "目标队列为空，未启动"
+                    pending_notes.append(("error", f"定时计划「{s['name']}」未启动：目标队列为空", True))
+                    continue
+                s["last_status"] = "ok"
+                s["last_note"] = f"已启动队列（{len(ids)} 个应用）"
+                to_start = (ids, s["name"])
+                pending_notes.append(("info", f"定时计划「{s['name']}」已开始执行（{len(ids)} 个应用）", True))
+        if changed:
+            self.save()
+        for kind, msg, desktop in pending_notes:
+            self.notify(kind, msg, desktop=desktop)
+        if to_start:
+            ids, name = to_start
+            try:
+                self.start_sequence(app_ids=ids, source=name)
+            except Exception as e:
+                self.notify("error", f"定时计划「{name}」启动失败：{e}", desktop=True)
 
 
 def fmt_duration(sec):

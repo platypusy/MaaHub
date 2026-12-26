@@ -16,7 +16,7 @@ import core
 import integrations
 import tray
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 if getattr(sys, "frozen", False):
     WEB_DIR = os.path.join(sys._MEIPASS, "web")
@@ -69,12 +69,22 @@ class Api:
             "run_count": len(hist),
         }
 
+    def _sched_view(self, s):
+        ids = self._hub._schedule_targets(s)
+        id_map = {a["id"]: a["name"] for a in self._hub.apps}
+        return {
+            **s,
+            "next_run": core.next_schedule_run(s),
+            "target_names": [id_map[i] for i in ids if i in id_map],
+        }
+
     def bootstrap(self):
         h = self._hub
         with h.lock:
             settings = {"close_to_tray": True, "desktop_notify": True, **h.settings}
             return {
                 "apps": [self._view(a) for a in h.apps],
+                "schedules": [self._sched_view(s) for s in h.schedules],
                 "kinds": core.KINDS,
                 "settings": settings,
                 "config_path": core.CONFIG_PATH,
@@ -95,6 +105,7 @@ class Api:
                     snap.append((aid, list(p), h.run_started.get(aid),
                                  h.locked.get(aid, False), h.updating.get(aid, False), app_copy))
             seq = h.seq
+            schedules = [self._sched_view(s) for s in h.schedules]
             events = [e for e in h.events if e["t"] > since]
         # 在锁外解析日志中的当前任务，避免文件 IO 阻塞 Hub.lock
         running = {}
@@ -114,6 +125,7 @@ class Api:
         return {
             "running": running,
             "seq": seq,
+            "schedules": schedules,
             "events": events,
             "now": time.time(),
         }
@@ -249,6 +261,25 @@ class Api:
 
     def seq_cancel(self):
         self._hub.cancel_sequence()
+        return True
+
+    # ---------- 定时计划
+    def save_schedule(self, data):
+        s = self._hub.save_schedule(data or {})
+        with self._hub.lock:
+            return self._sched_view(s)
+
+    def delete_schedule(self, sid):
+        self._hub.delete_schedule(sid)
+        return True
+
+    def toggle_schedule(self, sid, enabled):
+        s = self._hub.toggle_schedule(sid, enabled)
+        with self._hub.lock:
+            return self._sched_view(s)
+
+    def run_schedule(self, sid):
+        self._hub.run_schedule_now(sid)
         return True
 
     # ---------- 文件、日志与报错截图

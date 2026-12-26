@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from ctypes import wintypes
 
-USER_AGENT = "MaaHub/1.2.0 (+https://github.com/platypusy/MaaHub)"
+USER_AGENT = "MaaHub/1.3.0 (+https://github.com/platypusy/MaaHub)"
 
 
 # ================================================================ 通用读取

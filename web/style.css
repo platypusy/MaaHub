@@ -577,3 +577,23 @@ select.input option { background: var(--solid); color: var(--text); }
 .shot-meta { padding: 6px 8px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .modal.modal-wide { width: min(920px, 96vw); }
 .shot-full { width: 100%; max-height: 68vh; object-fit: contain; border-radius: 12px; background: var(--log-bg); border: 1px solid var(--border); display: block; margin-top: 12px; }
+
+/* ============================================================ 定时执行 */
+.sched-list { display: flex; flex-direction: column; gap: 10px; }
+.sched-item {
+  display: flex; align-items: center; gap: 16px; padding: 14px 16px; border-radius: 14px;
+  background: var(--surface-2); border: 1px solid var(--border); transition: all .18s var(--ease);
+}
+.sched-item:hover { border-color: var(--border-2); }
+.sched-item.off { opacity: .55; }
+.sched-time {
+  font-family: var(--mono); font-size: 24px; font-weight: 700; letter-spacing: .5px;
+  color: var(--primary); min-width: 78px; text-align: center;
+}
+.sched-info { flex: 1; min-width: 0; }
+.sched-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sched-head b { font-size: 15px; font-weight: 650; }
+.sched-meta { margin-top: 5px; font-size: 12.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-acts { display: flex; align-items: center; gap: 4px; flex: none; }
+.sched-acts .switch { margin-left: 6px; }
+.sched-app-pick { max-height: 220px; overflow: auto; }

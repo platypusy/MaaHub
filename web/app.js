@@ -7,7 +7,7 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const S = {
-  apps: [], kinds: {}, settings: {}, running: {}, seq: null, now: Date.now() / 1000,
+  apps: [], schedules: [], kinds: {}, settings: {}, running: {}, seq: null, now: Date.now() / 1000,
   page: 'home', detailId: null, lastEvt: 0, sig: '', version: '', config: '',
   checkingUpdates: false, checkingApp: null, advOpen: {},
   log: { appId: null, files: [], path: null, lines: [], truncated: false, level: 'all', q: '', follow: true },
@@ -45,7 +45,22 @@ function fmtWhen(ts) {
   const day = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 864e5);
   if (day === 0) return `今天 ${hm}`;
   if (day === 1) return `昨天 ${hm}`;
+  if (day === -1) return `明天 ${hm}`;
   return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
+function fmtDays(days) {
+  if (!days || !days.length) return '仅一次';
+  const s = [...days].sort((a, b) => a - b);
+  if (s.length === 7) return '每天';
+  if (s.join(',') === '0,1,2,3,4') return '工作日';
+  if (s.join(',') === '5,6') return '周末';
+  return '周' + s.map(d => WEEKDAYS[d]).join('、');
+}
+function nextActiveSchedule() {
+  return (S.schedules || [])
+    .filter(s => s.enabled && s.next_run)
+    .sort((a, b) => a.next_run - b.next_run)[0] || null;
 }
 function fmtSize(n) {
   if (n < 1024) return n + ' B';
@@ -112,7 +127,10 @@ window.addEventListener('pywebviewready', init);
 
 async function init() {
   const b = await api().bootstrap();
-  Object.assign(S, { apps: b.apps, kinds: b.kinds, settings: b.settings || {}, version: b.version, config: b.config_path, isAdmin: b.is_admin });
+  Object.assign(S, {
+    apps: b.apps, schedules: b.schedules || [], kinds: b.kinds,
+    settings: b.settings || {}, version: b.version, config: b.config_path, isAdmin: b.is_admin,
+  });
   const st = await api().state(0);
   S.lastEvt = Math.max(st.now, ...st.events.map(e => e.t));
   applyState(st);
@@ -126,6 +144,7 @@ async function init() {
 function applyState(st) {
   S.running = st.running || {};
   S.seq = st.seq;
+  if (Array.isArray(st.schedules)) S.schedules = st.schedules;
   S.now = st.now;
   S.clockSkew = Date.now() / 1000 - st.now;
 }
@@ -133,6 +152,7 @@ function applyState(st) {
 async function reloadApps() {
   const b = await api().bootstrap();
   S.apps = b.apps;
+  if (Array.isArray(b.schedules)) S.schedules = b.schedules;
 }
 
 async function poll() {
@@ -143,7 +163,8 @@ async function poll() {
     applyState(st);
     const newRunning = Object.keys(S.running).sort().join();
     const cur = Object.entries(S.running).map(([k, v]) => k + ':' + (v.current || '') + ':' + (v.updating ? 1 : 0)).sort().join();
-    const sig = newRunning + '|' + cur + '|' + JSON.stringify(S.seq);
+    const sch = (S.schedules || []).map(s => `${s.id}:${s.enabled ? 1 : 0}:${s.last_fired || 0}:${s.next_run || 0}`).join();
+    const sig = newRunning + '|' + cur + '|' + JSON.stringify(S.seq) + '|' + sch;
     if (sig !== S.sig) {
       S.sig = sig;
       if (oldRunning !== newRunning) await reloadApps();   // 运行记录可能变了
@@ -246,6 +267,8 @@ function pageHome() {
     const done = S.seq.steps.filter(s => ['done', 'fail'].includes(s.state)).length;
     seqText = `进行中 ${done}/${S.seq.steps.length}`;
   }
+  const nextSch = nextActiveSchedule();
+  const seqLabel = nextSch ? `下次定时 ${fmtWhen(nextSch.next_run)}` : '顺序执行队列';
   return `<div class="page">
     <div class="page-head">
       <div class="grow">
@@ -263,7 +286,7 @@ function pageHome() {
       <div class="card stat"><div class="stat-ic tint-blue">${icon('clock')}</div>
         <div><div class="stat-v">${todayRuns}</div><div class="stat-l">今日运行</div></div></div>
       <div class="card stat" data-act="nav" data-page="seq" style="cursor:pointer"><div class="stat-ic tint-violet">${icon('route')}</div>
-        <div><div class="stat-v" style="font-size:18px">${seqText}</div><div class="stat-l">顺序执行队列</div></div></div>
+        <div><div class="stat-v" style="font-size:18px">${seqText}</div><div class="stat-l">${esc(seqLabel)}</div></div></div>
     </div>
 
     <div class="section-t"><h2>我的应用</h2></div>
@@ -575,12 +598,60 @@ function pageSeq() {
         <div class="hint">${icon('info')}<span>请确保每个程序都设置为“启动后自动执行”并“完成后退出”，否则需要手动关闭它，队列才会继续。60 秒内没检测到程序启动会记为失败并跳过。</span></div>
       </div>
       <div class="card card-pad">
-        <div class="card-h">${icon('activity')}<h2>${seq ? (active ? '正在执行' : '上次执行') : '执行预览'}</h2><div class="spacer"></div>
+        <div class="card-h">${icon('activity')}<h2>${seq ? (active ? '正在执行' : '上次执行') : '执行预览'}</h2>
+          ${seq && seq.source ? `<span class="tag accent">${icon('clock')}定时：${esc(seq.source)}</span>` : ''}
+          <div class="spacer"></div>
           ${seq ? `<span class="faint" style="font-size:12.5px">${fmtWhen(seq.started)} 开始${seq.finished ? ` · 用时 ${fmtDur(seq.finished - seq.started)}` : ''}</span>` : ''}</div>
         ${seq ? `<div class="progress"><i style="width:${pct}%"></i></div>` : ''}
         ${steps.length ? `<div class="timeline">${steps.map(stepRow).join('')}</div>`
           : `<div class="empty">${icon('route')}<div>队列为空，在左侧打开要执行的应用</div></div>`}
       </div>
+    </div>
+    ${scheduleCard()}
+  </div>`;
+}
+
+function scheduleCard() {
+  const list = S.schedules || [];
+  return `<div class="card card-pad" style="margin-top:18px">
+    <div class="card-h">
+      ${icon('calendar')}<h2>定时执行</h2>
+      <span class="faint" style="font-size:12.5px">到点自动启动顺序执行队列</span>
+      <div class="spacer"></div>
+      <button class="btn primary" data-act="sched-add" ${S.apps.length ? '' : 'disabled'}>${icon('plus')}新建定时</button>
+    </div>
+    ${list.length ? `<div class="sched-list">${list.map(scheduleRow).join('')}</div>`
+      : `<div class="empty" style="padding:26px 10px">${icon('clock')}<div>还没有定时计划，点击右上角「新建定时」可设置每日自动清体力</div></div>`}
+    <div class="hint">${icon('info')}<span>定时执行需要保持 MaaHub 在后台运行（建议在设置中开启“关闭窗口时最小化到系统托盘”）。到点时若已有队列在运行会自动跳过，避免冲突。</span></div>
+  </div>`;
+}
+
+function scheduleRow(s) {
+  const targets = s.target_names || [];
+  const targetText = targets.length ? targets.join(' → ') : '目标队列为空';
+  const metaParts = [];
+  if (s.enabled && s.next_run) metaParts.push(`下次：${fmtWhen(s.next_run)}`);
+  else if (!s.enabled) metaParts.push('已暂停');
+  metaParts.push(targetText);
+  if (s.last_note) metaParts.push(`上次：${s.last_note}`);
+  return `<div class="sched-item ${s.enabled ? '' : 'off'}">
+    <div class="sched-time">${esc(s.time)}</div>
+    <div class="sched-info">
+      <div class="sched-head">
+        <b>${esc(s.name)}</b>
+        <span class="tag accent">${esc(fmtDays(s.days))}</span>
+        <span class="tag">${s.mode === 'custom' ? `自定义 ${targets.length} 个` : '当前顺序队列'}</span>
+        ${s.last_status === 'error' ? `<span class="tag" style="color:var(--danger)">上次异常</span>` : ''}
+      </div>
+      <div class="sched-meta">${esc(metaParts.join(' · '))}</div>
+    </div>
+    <div class="sched-acts">
+      <button class="icon-btn" data-act="sched-run" data-id="${s.id}" title="立即执行此计划">${icon('play')}</button>
+      <button class="icon-btn" data-act="sched-edit" data-id="${s.id}" title="编辑">${icon('edit')}</button>
+      <button class="icon-btn" data-act="sched-del" data-id="${s.id}" title="删除">${icon('trash')}</button>
+      <label class="switch" title="${s.enabled ? '已启用' : '已暂停'}">
+        <input type="checkbox" data-sched-toggle="${s.id}" ${s.enabled ? 'checked' : ''}><span></span>
+      </label>
     </div>
   </div>`;
 }
@@ -920,6 +991,95 @@ async function scanDialog() {
   draw();
 }
 
+function scheduleDialog(sched) {
+  const isNew = !sched;
+  const d = sched
+    ? { id: sched.id, name: sched.name, time: sched.time, days: [...(sched.days || [])],
+        mode: sched.mode || 'sequence', app_ids: [...(sched.app_ids || [])], enabled: sched.enabled !== false }
+    : { name: '每日清体力', time: '04:05', days: [0, 1, 2, 3, 4, 5, 6],
+        mode: 'sequence', app_ids: S.apps.filter(a => a.in_sequence).map(a => a.id), enabled: true };
+  const presets = [
+    ['每天', [0, 1, 2, 3, 4, 5, 6]],
+    ['工作日', [0, 1, 2, 3, 4]],
+    ['周末', [5, 6]],
+    ['仅一次', []],
+  ];
+  const sameDays = (a, b) => a.length === b.length && [...a].sort().every((v, i) => v === b[i]);
+  const draw = () => modal(`
+    <h2>${isNew ? '新建定时计划' : '编辑定时计划'}</h2>
+    <div class="lead">到指定时间后自动按顺序启动队列，完成后自动退出。</div>
+    <div class="form-2">
+      <div class="form-row"><label>计划名称</label><input class="input" id="sc-name" value="${esc(d.name)}" placeholder="例如 每日清体力"></div>
+      <div class="form-row"><label>触发时间（24 小时制）</label><input class="input" type="time" id="sc-time" value="${esc(d.time)}"></div>
+    </div>
+    <div class="form-row">
+      <label>重复周期</label>
+      <div class="chips" style="margin-bottom:8px">
+        ${presets.map(([label, arr], i) => `<button class="chip ${sameDays(d.days, arr) ? 'on' : ''}" data-preset="${i}">${label}</button>`).join('')}
+      </div>
+      <div class="chips">
+        ${WEEKDAYS.map((w, i) => `<button class="chip ${d.days.includes(i) ? 'on' : ''}" data-day="${i}">周${w}</button>`).join('')}
+      </div>
+    </div>
+    <div class="form-row">
+      <label>执行目标</label>
+      <div class="seg">
+        <button class="${d.mode === 'sequence' ? 'on' : ''}" data-mode="sequence">${icon('route')}当前顺序队列</button>
+        <button class="${d.mode === 'custom' ? 'on' : ''}" data-mode="custom">${icon('layers')}自定义应用组合</button>
+      </div>
+    </div>
+    ${d.mode === 'custom' ? `<div class="form-row">
+      <label>选择要执行的应用（按列表顺序依次运行）</label>
+      <div class="sched-app-pick">
+        ${S.apps.map(a => {
+          const on = d.app_ids.includes(a.id);
+          return `<label class="scan-item" style="margin-bottom:6px;padding:9px 12px" data-pick="${a.id}">
+            <span class="switch"><input type="checkbox" ${on ? 'checked' : ''}><span></span></span>
+            <div><b>${esc(a.name)}</b> <span class="tag">${esc(a.kind_label)}</span></div>
+          </label>`;
+        }).join('')}
+      </div>
+    </div>` : ''}
+    <div class="modal-foot">
+      <button class="btn" id="sc-cancel">取消</button>
+      <button class="btn primary" id="sc-save">${icon('check')}${isNew ? '创建' : '保存'}</button>
+    </div>`, m => {
+    const sync = () => {
+      d.name = $('#sc-name', m).value.trim();
+      d.time = $('#sc-time', m).value || '04:05';
+    };
+    $$('[data-preset]', m).forEach(b => b.onclick = () => { sync(); d.days = [...presets[+b.dataset.preset][1]]; draw(); });
+    $$('[data-day]', m).forEach(b => b.onclick = () => {
+      sync();
+      const day = +b.dataset.day;
+      d.days = d.days.includes(day) ? d.days.filter(x => x !== day) : [...d.days, day].sort((a, b) => a - b);
+      draw();
+    });
+    $$('[data-mode]', m).forEach(b => b.onclick = () => { sync(); d.mode = b.dataset.mode; draw(); });
+    $$('[data-pick]', m).forEach(el => el.onclick = e => {
+      e.preventDefault();
+      sync();
+      const aid = el.dataset.pick;
+      const picked = new Set(d.app_ids);
+      picked.has(aid) ? picked.delete(aid) : picked.add(aid);
+      d.app_ids = S.apps.map(a => a.id).filter(i => picked.has(i));
+      draw();
+    });
+    $('#sc-cancel', m).onclick = closeModal;
+    $('#sc-save', m).onclick = async () => {
+      sync();
+      if (!d.time) { toast('error', '请选择触发时间'); return; }
+      if (d.mode === 'custom' && !d.app_ids.length) { toast('error', '请至少选择一个应用'); return; }
+      await call('save_schedule', d);
+      closeModal();
+      await reloadApps();
+      render(true);
+      toast('success', isNew ? '已创建定时计划' : '已保存定时计划');
+    };
+  });
+  draw();
+}
+
 /* ============================================================ 操作 */
 async function launchApp(id) {
   const a = appById(id);
@@ -1021,6 +1181,31 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'seq-cancel': await call('seq_cancel'); break;
+    case 'sched-add': scheduleDialog(null); break;
+    case 'sched-edit': {
+      const s = S.schedules.find(x => x.id === id);
+      if (s) scheduleDialog(s);
+      break;
+    }
+    case 'sched-del': {
+      const s = S.schedules.find(x => x.id === id);
+      if (s && await confirmBox(`删除定时计划「${s.name}」？`, '删除后将不再按该计划自动启动。', '删除', true)) {
+        await call('delete_schedule', id);
+        await reloadApps();
+        render(true);
+        toast('info', `已删除定时计划「${s.name}」`);
+      }
+      break;
+    }
+    case 'sched-run': {
+      const s = S.schedules.find(x => x.id === id);
+      if (s && await confirmBox(`立即执行「${s.name}」？`, `将按顺序启动：${(s.target_names || []).join(' → ') || '当前顺序队列'}`, '开始')) {
+        await call('run_schedule', id);
+        await reloadApps();
+        render(true);
+      }
+      break;
+    }
     case 'theme': setTheme(v); break;
     case 'cycle-theme': {
       const order = ['system', 'light', 'dark'];
@@ -1053,6 +1238,11 @@ document.addEventListener('click', async e => {
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.matches('input[type=checkbox][data-field]')) updateField(t.dataset.id, t.dataset.field, t.checked);
+  else if (t.matches('input[type=checkbox][data-sched-toggle]')) {
+    await call('toggle_schedule', t.dataset.schedToggle, t.checked);
+    await reloadApps();
+    render(true);
+  }
   else if (t.matches('input[type=checkbox][data-setting]')) {
     S.settings[t.dataset.setting] = t.checked;
     await call('set_setting', t.dataset.setting, t.checked);
